@@ -1,4 +1,9 @@
+node_modules/
+.next/
+.vercel/
+out/
 build/
+public/repo/
 .venv/
 __pycache__/
 *.pyc
@@ -6,3 +11,4 @@ __pycache__/
 *.jks
 *.p12
 config.yml
+next-env.d.ts

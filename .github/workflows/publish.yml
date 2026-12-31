@@ -11,21 +11,23 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  group: fdroid-publish
   cancel-in-progress: false
 
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
-    outputs:
-      has_secrets: ${{ steps.keystore.outputs.has_secrets }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -48,12 +50,15 @@ jobs:
           echo "Using build-tools: $BUILD_TOOLS_DIR"
           echo "$BUILD_TOOLS_DIR" >> "$GITHUB_PATH"
 
-      - name: Install fdroidserver and Python dependencies
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Install fdroidserver
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends rsync
           python3 -m pip install --upgrade pip
-          python3 -m pip install fdroidserver pyyaml segno pillow
+          python3 -m pip install fdroidserver pyyaml pillow
 
       - name: Sync signed APKs and Fastlane metadata
         env:
@@ -73,10 +78,10 @@ jobs:
           if [ -n "$FDROID_KEYSTORE_BASE64" ] && [ -n "$FDROID_KEYSTORE_PASSWORD" ] && [ -n "$FDROID_KEY_ALIAS" ] && [ -n "$FDROID_KEY_PASSWORD" ]; then
             printf '%s' "$FDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > build/keystore.p12
             chmod 600 build/keystore.p12
-            echo "has_secrets=true" >> "$GITHUB_OUTPUT"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
             echo "keystore_path=$(pwd)/build/keystore.p12" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::FDROID_KEYSTORE_* secrets are not configured yet. Running dry-run validation with a temporary key and skipping Pages deploy."
+            echo "::notice::FDROID_KEYSTORE_* secrets are not configured yet. Running dry-run validation with a temporary key."
             keytool -genkeypair \
               -storetype PKCS12 \
               -keystore /tmp/dryrun-fdroid.p12 \
@@ -88,7 +93,7 @@ jobs:
               -validity 1 \
               -dname "CN=Beans on Toast Dry Run"
             chmod 600 /tmp/dryrun-fdroid.p12
-            echo "has_secrets=false" >> "$GITHUB_OUTPUT"
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
             echo "keystore_path=/tmp/dryrun-fdroid.p12" >> "$GITHUB_OUTPUT"
           fi
 
@@ -99,7 +104,7 @@ jobs:
           FDROID_KEY_ALIAS: ${{ secrets.FDROID_KEY_ALIAS }}
           FDROID_KEY_PASSWORD: ${{ secrets.FDROID_KEY_PASSWORD }}
         run: |
-          if [ "${{ steps.keystore.outputs.has_secrets }}" = "true" ]; then
+          if [ "${{ steps.keystore.outputs.has_keystore }}" = "true" ]; then
             KS_PASS="$FDROID_KEYSTORE_PASSWORD"
             KEY_ALIAS="$FDROID_KEY_ALIAS"
             KEY_PASS="$FDROID_KEY_PASSWORD"
@@ -150,57 +155,67 @@ jobs:
             echo "Failed to extract 64-char SHA-256 fingerprint (got: '$FINGERPRINT')" >&2
             exit 1
           fi
-          echo "fingerprint=$FINGERPRINT" >> "$GITHUB_OUTPUT"
+
+          rm -rf public/repo
+          cp -a build/repo public/repo
+
+          python3 - "$FINGERPRINT" "${{ steps.keystore.outputs.has_keystore }}" <<'PY'
+          import json, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          fp = sys.argv[1]
+          has_keystore = sys.argv[2] == "true"
+          meta = {
+              "fingerprint": fp,
+              "dryRun": not has_keystore,
+              "updatedAt": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+          }
+          Path("public/repo/repo-meta.json").write_text(
+              json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
           echo "Repository signing SHA-256 fingerprint: $FINGERPRINT"
 
-      - name: Assemble static site
+      - name: Typecheck and verify Next.js build
         run: |
-          DRY_FLAG=""
-          if [ "${{ steps.keystore.outputs.has_secrets }}" != "true" ]; then
-            DRY_FLAG="--dry-run"
+          npm run typecheck
+          npm run build
+
+      - name: Check Vercel deploy readiness
+        id: vercel_ready
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          if [ "${{ steps.keystore.outputs.has_keystore }}" = "true" ] && [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Vercel production deploy until FDROID_KEYSTORE_* and VERCEL_TOKEN secrets are all configured."
           fi
-          python3 scripts/render_index.py \
-            --index build/repo/index-v2.json \
-            --fingerprint "${{ steps.fdroid.outputs.fingerprint }}" \
-            --out build/site \
-            --domain fdroid.beansontoast.app \
-            $DRY_FLAG
 
-          rm -rf build/site/repo
-          cp -a build/repo build/site/repo
-          cp assets/favicon.svg build/site/favicon.svg
-          cp assets/repo-icon.png build/site/repo-icon.png
-          ls -la build/site build/site/repo
-
-      - name: Configure GitHub Pages
-        if: steps.keystore.outputs.has_secrets == 'true'
-        uses: actions/configure-pages@v5
-
-      - name: Upload Pages artifact
-        if: steps.keystore.outputs.has_secrets == 'true'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: build/site
+      - name: Build and deploy to Vercel
+        if: steps.vercel_ready.outputs.deploy == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          npm install -g vercel@41
+          vercel pull --yes --environment=production
+          vercel build --prod
+          vercel deploy --prebuilt --prod --yes
 
       - name: Write dry-run summary
-        if: steps.keystore.outputs.has_secrets != 'true'
+        if: steps.vercel_ready.outputs.deploy != 'true'
         run: |
           {
             echo "## Dry-run build succeeded"
             echo ""
-            echo "All configured apps synced cleanly and \`fdroid update\` produced a valid signed \`index-v2.json\` + \`entry.jar\`."
+            echo "Synced APKs, built signed \`index-v2.json\` + \`entry.jar\`, and verified \`next build\` with static pages."
             echo ""
-            echo "GitHub Pages deployment was skipped because \`FDROID_KEYSTORE_BASE64\`, \`FDROID_KEYSTORE_PASSWORD\`, \`FDROID_KEY_ALIAS\`, and \`FDROID_KEY_PASSWORD\` are not set yet."
+            echo "Production deploy to Vercel was skipped until \`FDROID_KEYSTORE_*\` and \`VERCEL_TOKEN\` secrets are configured."
           } >> "$GITHUB_STEP_SUMMARY"
-
-  deploy:
-    needs: build
-    if: needs.build.outputs.has_secrets == 'true'
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
