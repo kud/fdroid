@@ -1,0 +1,34 @@
+{
+  "repo": {
+    "url": "https://fdroid.beansontoast.app/repo",
+    "domain": "fdroid.beansontoast.app",
+    "name": "Beans on Toast",
+    "description": "Small Android apps by Beans on Toast, signed directly by the author and built reproducibly from open-source releases."
+  },
+  "apps": [
+    {
+      "id": "app.beansontoast.tutti",
+      "repo": "kud/tutti",
+      "assetSuffix": "-fdroid.apk",
+      "metadataFile": "docs/fdroid/app.beansontoast.tutti.yml",
+      "website": "https://tutti.beansontoast.app",
+      "maxVersions": 3
+    },
+    {
+      "id": "app.beansontoast.brume",
+      "repo": "kud/brume",
+      "assetSuffix": "-fdroid.apk",
+      "metadataFile": "docs/fdroid/app.beansontoast.brume.yml",
+      "website": "https://brume.beansontoast.app",
+      "maxVersions": 3
+    },
+    {
+      "id": "app.beansontoast.pastille",
+      "repo": "kud/pastille",
+      "assetSuffix": "-fdroid.apk",
+      "metadataFile": "docs/fdroid/app.beansontoast.pastille.yml",
+      "website": "https://github.com/kud/pastille",
+      "maxVersions": 3
+    }
+  ]
+}
