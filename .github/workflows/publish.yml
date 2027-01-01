@@ -204,10 +204,10 @@ jobs:
           VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
         run: |
-          npm install -g vercel@41
-          vercel pull --yes --environment=production
-          vercel build --prod
-          vercel deploy --prebuilt --prod --yes
+          npm install -g vercel@69.12.0
+          vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+          vercel build --prod --token="$VERCEL_TOKEN"
+          vercel deploy --prebuilt --prod --yes --token="$VERCEL_TOKEN"
 
       - name: Write dry-run summary
         if: steps.vercel_ready.outputs.deploy != 'true'
