@@ -49,6 +49,7 @@ export default function RootLayout({
           <div className="bar">
             <span>Updated {repo.updatedIso}</span>
             <nav className="footer-links" aria-label="Repository links">
+              <Link href="/beta">Beta channel</Link>
               <a href="https://beansontoast.app/">beansontoast.app</a>
               <a href="https://github.com/kud/fdroid">Repository source</a>
               <a href="/repo/index-v2.json">index-v2.json</a>

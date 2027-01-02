@@ -8,6 +8,15 @@
     "authorEmail": "support@beansontoast.app",
     "authorWebSite": "https://beansontoast.app"
   },
+  "betaRepo": {
+    "url": "https://fdroid.beansontoast.app/beta/repo",
+    "domain": "fdroid.beansontoast.app",
+    "name": "Beans on Toast (Beta)",
+    "description": "Preview builds (-dev) and stable releases of Beans on Toast Android apps, signed with the same app keys so you can switch between Stable and Beta without losing data.",
+    "authorName": "Beans on Toast",
+    "authorEmail": "support@beansontoast.app",
+    "authorWebSite": "https://beansontoast.app"
+  },
   "apps": [
     {
       "id": "app.beansontoast.tutti",

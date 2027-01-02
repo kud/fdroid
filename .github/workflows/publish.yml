@@ -3,6 +3,8 @@ name: Publish F-Droid repository
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch:
@@ -13,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fdroid-publish
+  group: fdroid-publish-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -60,28 +62,32 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install fdroidserver pyyaml pillow
 
-      - name: Sync signed APKs and Fastlane metadata
+      - name: Sync signed APKs and Fastlane metadata (stable)
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/sync_apps.py --config apps.json --out build
+          python3 scripts/sync_apps.py --config apps.json --out build --channel stable
 
-      - name: Prepare repository signing keystore
+      - name: Prepare repository signing keystores
         id: keystore
         env:
           FDROID_KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
           FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
           FDROID_KEY_ALIAS: ${{ secrets.FDROID_KEY_ALIAS }}
           FDROID_KEY_PASSWORD: ${{ secrets.FDROID_KEY_PASSWORD }}
+          FDROID_BETA_KEYSTORE_BASE64: ${{ secrets.FDROID_BETA_KEYSTORE_BASE64 }}
+          FDROID_BETA_KEYSTORE_PASSWORD: ${{ secrets.FDROID_BETA_KEYSTORE_PASSWORD }}
+          FDROID_BETA_KEY_ALIAS: ${{ secrets.FDROID_BETA_KEY_ALIAS }}
+          FDROID_BETA_KEY_PASSWORD: ${{ secrets.FDROID_BETA_KEY_PASSWORD }}
         run: |
-          mkdir -p build
-          if [ -n "$FDROID_KEYSTORE_BASE64" ] && [ -n "$FDROID_KEYSTORE_PASSWORD" ] && [ -n "$FDROID_KEY_ALIAS" ] && [ -n "$FDROID_KEY_PASSWORD" ]; then
+          mkdir -p build build-beta
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$FDROID_KEYSTORE_BASE64" ] && [ -n "$FDROID_KEYSTORE_PASSWORD" ] && [ -n "$FDROID_KEY_ALIAS" ] && [ -n "$FDROID_KEY_PASSWORD" ]; then
             printf '%s' "$FDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > build/keystore.p12
             chmod 600 build/keystore.p12
             echo "has_keystore=true" >> "$GITHUB_OUTPUT"
             echo "keystore_path=$(pwd)/build/keystore.p12" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::FDROID_KEYSTORE_* secrets are not configured yet. Running dry-run validation with a temporary key."
+            echo "::notice::Using temporary dry-run signing key for stable repository."
             keytool -genkeypair \
               -storetype PKCS12 \
               -keystore /tmp/dryrun-fdroid.p12 \
@@ -97,7 +103,48 @@ jobs:
             echo "keystore_path=/tmp/dryrun-fdroid.p12" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build and sign F-Droid index
+          # Beta repo MUST use its own distinct signing key: F-Droid treats two URLs signed with the
+          # same key as mirrors of a single repository.
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$FDROID_BETA_KEYSTORE_BASE64" ] && [ -n "$FDROID_BETA_KEYSTORE_PASSWORD" ] && [ -n "$FDROID_BETA_KEY_ALIAS" ] && [ -n "$FDROID_BETA_KEY_PASSWORD" ]; then
+            printf '%s' "$FDROID_BETA_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > build-beta/keystore.p12
+            chmod 600 build-beta/keystore.p12
+            echo "build_beta=true" >> "$GITHUB_OUTPUT"
+            echo "beta_dryrun=false" >> "$GITHUB_OUTPUT"
+            echo "beta_keystore_mode=dedicated" >> "$GITHUB_OUTPUT"
+            echo "beta_keystore_path=$(pwd)/build-beta/keystore.p12" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$FDROID_KEYSTORE_BASE64" ] && [ -n "$FDROID_KEYSTORE_PASSWORD" ] && [ -n "$FDROID_BETA_KEY_ALIAS" ]; then
+            cp build/keystore.p12 build-beta/keystore.p12
+            chmod 600 build-beta/keystore.p12
+            echo "build_beta=true" >> "$GITHUB_OUTPUT"
+            echo "beta_dryrun=false" >> "$GITHUB_OUTPUT"
+            echo "beta_keystore_mode=shared_keystore" >> "$GITHUB_OUTPUT"
+            echo "beta_keystore_path=$(pwd)/build-beta/keystore.p12" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "pull_request" ] || [ -z "$FDROID_KEYSTORE_BASE64" ]; then
+            echo "::notice::Using temporary dry-run signing key for beta repository."
+            keytool -genkeypair \
+              -storetype PKCS12 \
+              -keystore /tmp/dryrun-fdroid-beta.p12 \
+              -storepass dryrun-pass \
+              -keypass dryrun-pass \
+              -alias fdroid-beta \
+              -keyalg RSA \
+              -keysize 4096 \
+              -validity 1 \
+              -dname "CN=Beans on Toast Beta Dry Run"
+            chmod 600 /tmp/dryrun-fdroid-beta.p12
+            echo "build_beta=true" >> "$GITHUB_OUTPUT"
+            echo "beta_dryrun=true" >> "$GITHUB_OUTPUT"
+            echo "beta_keystore_mode=dryrun" >> "$GITHUB_OUTPUT"
+            echo "beta_keystore_path=/tmp/dryrun-fdroid-beta.p12" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::FDROID_BETA_KEY_* secrets are not configured yet. Skipping /beta/repo in production deploy."
+            echo "build_beta=false" >> "$GITHUB_OUTPUT"
+            echo "beta_dryrun=false" >> "$GITHUB_OUTPUT"
+            echo "beta_keystore_mode=none" >> "$GITHUB_OUTPUT"
+            echo "beta_keystore_path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and sign stable F-Droid index
         id: fdroid
         env:
           FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
@@ -176,7 +223,108 @@ jobs:
           )
           PY
 
-          echo "Repository signing SHA-256 fingerprint: $FINGERPRINT"
+          echo "fingerprint=$FINGERPRINT" >> "$GITHUB_OUTPUT"
+          echo "Stable repository signing SHA-256 fingerprint: $FINGERPRINT"
+
+      - name: Sync signed APKs and Fastlane metadata (beta)
+        if: steps.keystore.outputs.build_beta == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/sync_apps.py --config apps.json --out build-beta --channel beta
+
+      - name: Build and sign beta F-Droid index
+        if: steps.keystore.outputs.build_beta == 'true'
+        env:
+          FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
+          FDROID_BETA_KEYSTORE_PASSWORD: ${{ secrets.FDROID_BETA_KEYSTORE_PASSWORD }}
+          FDROID_BETA_KEY_ALIAS: ${{ secrets.FDROID_BETA_KEY_ALIAS }}
+          FDROID_BETA_KEY_PASSWORD: ${{ secrets.FDROID_BETA_KEY_PASSWORD }}
+        run: |
+          mode="${{ steps.keystore.outputs.beta_keystore_mode }}"
+          if [ "$mode" = "dedicated" ]; then
+            KS_PASS="$FDROID_BETA_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$FDROID_BETA_KEY_ALIAS"
+            KEY_PASS="$FDROID_BETA_KEY_PASSWORD"
+          elif [ "$mode" = "shared_keystore" ]; then
+            KS_PASS="$FDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$FDROID_BETA_KEY_ALIAS"
+            KEY_PASS="${FDROID_BETA_KEY_PASSWORD:-$FDROID_KEYSTORE_PASSWORD}"
+          else
+            KS_PASS="dryrun-pass"
+            KEY_ALIAS="fdroid-beta"
+            KEY_PASS="dryrun-pass"
+          fi
+
+          cp assets/repo-icon.png build-beta/repo-icon.png
+
+          python3 - "${{ steps.keystore.outputs.beta_keystore_path }}" "$KS_PASS" "$KEY_ALIAS" "$KEY_PASS" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          import yaml
+
+          keystore_path, ks_pass, key_alias, key_pass = sys.argv[1:5]
+          repo = json.loads(Path("apps.json").read_text(encoding="utf-8"))["betaRepo"]
+          cfg = {
+              "repo_url": repo["url"],
+              "repo_name": repo["name"],
+              "repo_description": repo["description"],
+              "repo_icon": "repo-icon.png",
+              "archive_older": 0,
+              "sdk_path": os.environ.get("ANDROID_HOME", ""),
+              "keystore": keystore_path,
+              "repo_keyalias": key_alias,
+              "keystorepass": ks_pass,
+              "keypass": key_pass,
+          }
+          out = Path("build-beta/config.yml")
+          out.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
+          os.chmod(out, 0o600)
+          PY
+
+          (cd build-beta && fdroid update --pretty --verbose)
+
+          test -s build-beta/repo/index-v2.json
+          test -s build-beta/repo/entry.jar
+
+          BETA_FINGERPRINT=$(keytool -list -v \
+            -keystore "${{ steps.keystore.outputs.beta_keystore_path }}" \
+            -storepass "$KS_PASS" \
+            -alias "$KEY_ALIAS" \
+            | awk '/SHA256:/ {gsub(/:/, "", $2); print toupper($2); exit}')
+
+          if [ "${#BETA_FINGERPRINT}" -ne 64 ]; then
+            echo "Failed to extract 64-char beta SHA-256 fingerprint (got: '$BETA_FINGERPRINT')" >&2
+            exit 1
+          fi
+
+          if [ "$BETA_FINGERPRINT" = "${{ steps.fdroid.outputs.fingerprint }}" ]; then
+            echo "::error::Beta repository signing key matches the stable key. F-Droid treats two URLs signed with one key as mirrors; configure a distinct beta key."
+            exit 1
+          fi
+
+          rm -rf public/beta/repo
+          mkdir -p public/beta
+          cp -a build-beta/repo public/beta/repo
+
+          python3 - "$BETA_FINGERPRINT" "${{ steps.keystore.outputs.beta_dryrun }}" <<'PY'
+          import json, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          fp = sys.argv[1]
+          beta_dryrun = sys.argv[2] == "true"
+          meta = {
+              "fingerprint": fp,
+              "dryRun": beta_dryrun,
+              "updatedAt": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+          }
+          Path("public/beta/repo/repo-meta.json").write_text(
+              json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+          echo "Beta repository signing SHA-256 fingerprint: $BETA_FINGERPRINT"
 
       - name: Typecheck and verify Next.js build
         run: |
@@ -190,11 +338,11 @@ jobs:
           VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
         run: |
-          if [ "${{ steps.keystore.outputs.has_keystore }}" = "true" ] && [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ "${{ steps.keystore.outputs.has_keystore }}" = "true" ] && [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"
           else
             echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping Vercel production deploy until FDROID_KEYSTORE_* and VERCEL_TOKEN secrets are all configured."
+            echo "::notice::Skipping Vercel production deploy (pull request or missing signing/Vercel secrets)."
           fi
 
       - name: Build and deploy to Vercel
@@ -215,7 +363,5 @@ jobs:
           {
             echo "## Dry-run build succeeded"
             echo ""
-            echo "Synced APKs, built signed \`index-v2.json\` + \`entry.jar\`, and verified \`next build\` with static pages."
-            echo ""
-            echo "Production deploy to Vercel was skipped until \`FDROID_KEYSTORE_*\` and \`VERCEL_TOKEN\` secrets are configured."
+            echo "Synced APKs, built signed \`index-v2.json\` + \`entry.jar\` (stable + beta), and verified \`next build\` with static pages."
           } >> "$GITHUB_STEP_SUMMARY"
