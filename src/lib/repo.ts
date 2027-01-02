@@ -55,18 +55,24 @@ interface RepoMetaFile {
   updatedAt?: string;
 }
 
+export type RepoChannel = "stable" | "beta";
+
+interface AppsRegistryRepo {
+  url?: string;
+  domain?: string;
+  name?: string;
+  description?: string;
+}
+
 interface AppsRegistry {
-  repo?: {
-    url?: string;
-    domain?: string;
-    name?: string;
-    description?: string;
-  };
+  repo?: AppsRegistryRepo;
+  betaRepo?: AppsRegistryRepo;
 }
 
 export interface AppVersion {
   versionName: string;
   versionCode: number;
+  isPrerelease: boolean;
   size: number;
   sha256: string;
   apkPath: string;
@@ -99,9 +105,11 @@ export interface RepoApp {
 }
 
 export interface RepoData {
+  channel: RepoChannel;
   name: string;
   description: string;
   repoUrl: string;
+  indexPath: string;
   fingerprint: string;
   formattedFingerprint: string;
   qrPayload: string;
@@ -132,9 +140,9 @@ function pickLocalizedMedia<T>(record: Record<string, T> | undefined): T | undef
   return Object.values(record)[0];
 }
 
-function toRepoPath(rawName: string | undefined): string | null {
+function toRepoPath(rawName: string | undefined, basePath: string): string | null {
   if (!rawName) return null;
-  return `/repo/${rawName.replace(/^\/+/, "")}`;
+  return `${basePath}/${rawName.replace(/^\/+/, "")}`;
 }
 
 export function formatFingerprint(fp: string): string {
@@ -159,20 +167,31 @@ function readJsonIfExists<T>(filePath: string): T | null {
   return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
 }
 
-export function loadRepoData(): RepoData {
+export function loadRepoData(channel: RepoChannel = "stable"): RepoData {
   const cwd = process.cwd();
-  const registry = readJsonIfExists<AppsRegistry>(path.join(cwd, "apps.json"));
-  const index = readJsonIfExists<IndexV2>(path.join(cwd, "public", "repo", "index-v2.json"));
-  const meta = readJsonIfExists<RepoMetaFile>(path.join(cwd, "public", "repo", "repo-meta.json"));
+  const isBeta = channel === "beta";
+  const publicDir = isBeta
+    ? path.join(cwd, "public", "beta", "repo")
+    : path.join(cwd, "public", "repo");
+  const basePath = isBeta ? "/beta/repo" : "/repo";
 
-  const defaultName = registry?.repo?.name ?? "Beans on Toast";
+  const registry = readJsonIfExists<AppsRegistry>(path.join(cwd, "apps.json"));
+  const index = readJsonIfExists<IndexV2>(path.join(publicDir, "index-v2.json"));
+  const meta = readJsonIfExists<RepoMetaFile>(path.join(publicDir, "repo-meta.json"));
+
+  const regRepo = isBeta ? registry?.betaRepo : registry?.repo;
+  const defaultName = regRepo?.name ?? (isBeta ? "Beans on Toast (Beta)" : "Beans on Toast");
   const defaultDesc =
-    registry?.repo?.description ??
-    "Small Android apps by Beans on Toast, signed directly by the author and built reproducibly from open-source releases.";
-  const defaultUrl = (registry?.repo?.url ?? "https://fdroid.beansontoast.app/repo").replace(
-    /\/+$/,
-    "",
-  );
+    regRepo?.description ??
+    (isBeta
+      ? "Preview builds (-dev) and stable releases of Beans on Toast Android apps, signed with the same app keys so you can switch between Stable and Beta without losing data."
+      : "Small Android apps by Beans on Toast, signed directly by the studio and built reproducibly from open-source releases.");
+  const defaultUrl = (
+    regRepo?.url ??
+    (isBeta
+      ? "https://fdroid.beansontoast.app/beta/repo"
+      : "https://fdroid.beansontoast.app/repo")
+  ).replace(/\/+$/, "");
 
   const name = pickLocalized(index?.repo?.name, defaultName);
   const description = pickLocalized(index?.repo?.description, defaultDesc);
@@ -193,22 +212,26 @@ export function loadRepoData(): RepoData {
     if (rawVersions.length === 0) continue;
 
     const versions: AppVersion[] = rawVersions
-      .map((v) => ({
-        versionName: v.manifest?.versionName ?? "",
-        versionCode: Number(v.manifest?.versionCode ?? 0),
-        size: Number(v.file?.size ?? 0),
-        sha256: v.file?.sha256 ?? "",
-        apkPath: toRepoPath(v.file?.name) ?? "",
-        whatsNew: pickLocalized(v.whatsNew, ""),
-        addedIso: v.added ? new Date(v.added).toISOString().slice(0, 10) : null,
-      }))
+      .map((v) => {
+        const versionName = v.manifest?.versionName ?? "";
+        return {
+          versionName,
+          versionCode: Number(v.manifest?.versionCode ?? 0),
+          isPrerelease: versionName.includes("-"),
+          size: Number(v.file?.size ?? 0),
+          sha256: v.file?.sha256 ?? "",
+          apkPath: toRepoPath(v.file?.name, basePath) ?? "",
+          whatsNew: pickLocalized(v.whatsNew, ""),
+          addedIso: v.added ? new Date(v.added).toISOString().slice(0, 10) : null,
+        };
+      })
       .sort((a, b) => b.versionCode - a.versionCode);
 
     const appMeta = pkg.metadata ?? {};
     const iconEntry = pickLocalizedMedia(appMeta.icon);
     const phoneShots = pickLocalizedMedia(appMeta.screenshots?.phone) ?? [];
     const screenshots = phoneShots
-      .map((s) => toRepoPath(s.name))
+      .map((s) => toRepoPath(s.name, basePath))
       .filter((s): s is string => Boolean(s));
 
     const antiFeatures: AntiFeatureNote[] = Object.entries(appMeta.antiFeatures ?? {}).map(
@@ -232,7 +255,7 @@ export function loadRepoData(): RepoData {
       issueTracker: appMeta.issueTracker ?? null,
       changelogUrl: appMeta.changelog ?? null,
       donateUrl: appMeta.donate?.[0] ?? null,
-      iconPath: toRepoPath(iconEntry?.name),
+      iconPath: toRepoPath(iconEntry?.name, basePath),
       screenshots,
       antiFeatures,
       latest: versions[0],
@@ -243,9 +266,11 @@ export function loadRepoData(): RepoData {
   apps.sort((a, b) => a.name.localeCompare(b.name));
 
   return {
+    channel,
     name,
     description,
     repoUrl,
+    indexPath: `${basePath}/index-v2.json`,
     fingerprint,
     formattedFingerprint,
     qrPayload,
@@ -258,6 +283,21 @@ export function loadRepoData(): RepoData {
 }
 
 export function getAppBySlug(slug: string): RepoApp | null {
-  const { apps } = loadRepoData();
-  return apps.find((app) => app.slug === slug) ?? null;
+  const stable = loadRepoData("stable").apps.find((app) => app.slug === slug);
+  if (stable) return stable;
+  return loadRepoData("beta").apps.find((app) => app.slug === slug) ?? null;
+}
+
+export function getAppBetaLatest(appId: string): AppVersion | null {
+  const beta = loadRepoData("beta");
+  if (!beta.hasIndex) return null;
+  const match = beta.apps.find((app) => app.id === appId);
+  return match?.latest ?? null;
+}
+
+export function getAllAppSlugs(): string[] {
+  const slugs = new Set<string>();
+  for (const app of loadRepoData("stable").apps) slugs.add(app.slug);
+  for (const app of loadRepoData("beta").apps) slugs.add(app.slug);
+  return Array.from(slugs);
 }

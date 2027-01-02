@@ -1,7 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { formatBytes, getAppBySlug, loadRepoData } from "@/lib/repo";
+import {
+  formatBytes,
+  getAllAppSlugs,
+  getAppBetaLatest,
+  getAppBySlug,
+} from "@/lib/repo";
 
 export const dynamic = "force-static";
 
@@ -10,8 +15,7 @@ interface AppPageProps {
 }
 
 export function generateStaticParams() {
-  const { apps } = loadRepoData();
-  return apps.map((app) => ({ slug: app.slug }));
+  return getAllAppSlugs().map((slug) => ({ slug }));
 }
 
 export async function generateMetadata({
@@ -32,6 +36,9 @@ export default async function AppDetailPage({ params }: AppPageProps) {
   if (!app) notFound();
 
   const latestSize = formatBytes(app.latest.size);
+  const betaLatest = getAppBetaLatest(app.id);
+  const hasNewerBeta =
+    betaLatest !== null && betaLatest.versionCode > app.latest.versionCode;
 
   return (
     <>
@@ -70,6 +77,9 @@ export default async function AppDetailPage({ params }: AppPageProps) {
           {app.latest.versionName && (
             <span className="tag">v{app.latest.versionName}</span>
           )}
+          {app.latest.isPrerelease && (
+            <span className="tag tag-beta">Preview</span>
+          )}
           {app.license && <span className="tag tag-soft">{app.license}</span>}
           {latestSize && <span className="tag tag-soft">{latestSize}</span>}
         </div>
@@ -102,6 +112,37 @@ export default async function AppDetailPage({ params }: AppPageProps) {
           )}
         </div>
       </section>
+
+      {hasNewerBeta && betaLatest && (
+        <section className="detail-section">
+          <h2>Latest preview (Beta channel)</h2>
+          <div className="release-row">
+            <div>
+              <strong>v{betaLatest.versionName}</strong>{" "}
+              <span className="tag tag-beta">Preview</span>{" "}
+              <span className="release-sha">
+                (code {betaLatest.versionCode}
+                {betaLatest.size ? ` · ${formatBytes(betaLatest.size)}` : ""})
+              </span>
+              {betaLatest.sha256 && (
+                <div className="release-sha">
+                  SHA-256: {betaLatest.sha256.slice(0, 16)}&hellip;
+                </div>
+              )}
+            </div>
+            <div className="app-links" style={{ paddingTop: 0 }}>
+              <Link className="app-link" href="/beta">
+                Beta channel
+              </Link>
+              {betaLatest.apkPath && (
+                <a className="app-link app-link-apk" href={betaLatest.apkPath}>
+                  Download preview APK
+                </a>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
 
       {app.latest.whatsNew && (
         <section className="detail-section">

@@ -3,7 +3,9 @@ node_modules/
 .vercel/
 out/
 build/
+build-beta/
 public/repo/
+public/beta/
 .venv/
 __pycache__/
 *.pyc

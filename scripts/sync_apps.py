@@ -7,7 +7,9 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import urllib.error
@@ -34,6 +36,25 @@ STRIP_METADATA_KEYS = {
     "CurrentVersion",
     "CurrentVersionCode",
 }
+
+VERSION_CODE_RE = re.compile(r"versionCode='(\d+)'")
+
+
+def read_apk_version_code(apk_path: Path) -> int | None:
+    aapt2 = shutil.which("aapt2")
+    if not aapt2:
+        return None
+    try:
+        proc = subprocess.run(
+            [aapt2, "dump", "badging", str(apk_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    match = VERSION_CODE_RE.search(proc.stdout)
+    return int(match.group(1)) if match else None
 
 
 def api_get_json(url: str, token: str | None) -> Any:
@@ -136,38 +157,71 @@ def extract_metadata_from_tarball(
     return wrote_yml, fastlane_files
 
 
+def pick_releases(
+    releases: list[dict[str, Any]],
+    suffix: str,
+    max_versions: int,
+    channel: str,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    stable_matches: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    prerelease_matches: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    for rel in releases:
+        if rel.get("draft"):
+            continue
+        is_pre = bool(rel.get("prerelease"))
+        if channel == "stable" and is_pre:
+            continue
+        asset = next(
+            (a for a in rel.get("assets", []) if a.get("name", "").endswith(suffix)),
+            None,
+        )
+        if asset is None:
+            continue
+        if is_pre:
+            prerelease_matches.append((rel, asset))
+        else:
+            stable_matches.append((rel, asset))
+
+    if channel == "stable":
+        return stable_matches[:max_versions]
+
+    # Beta channel: keep up to (max_versions - 1) newest pre-releases plus the latest stable
+    # fallback so every app stays available on Beta and upgrades cleanly to the next final release.
+    selected: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    if stable_matches:
+        pre_limit = max(1, max_versions - 1)
+        selected.extend(prerelease_matches[:pre_limit])
+        selected.append(stable_matches[0])
+        if len(selected) < max_versions:
+            selected.extend(stable_matches[1 : max_versions - len(selected) + 1])
+    else:
+        selected.extend(prerelease_matches[:max_versions])
+    return selected
+
+
 def sync_app(
     app_cfg: dict[str, Any],
     repo_cfg: dict[str, Any],
     out_dir: Path,
     token: str | None,
+    channel: str,
 ) -> int:
     app_id = app_cfg["id"]
     repo = app_cfg["repo"]
     suffix = app_cfg.get("assetSuffix", "-fdroid.apk")
     max_versions = int(app_cfg.get("maxVersions", 3))
 
-    releases_url = f"https://api.github.com/repos/{repo}/releases?per_page=20"
+    releases_url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
     try:
         releases = api_get_json(releases_url, token)
     except urllib.error.HTTPError as exc:
         print(f"WARN {repo}: failed to list releases ({exc.code}); skipping", file=sys.stderr)
         return 0
 
-    matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for rel in releases:
-        if rel.get("draft") or rel.get("prerelease"):
-            continue
-        for asset in rel.get("assets", []):
-            name = asset.get("name", "")
-            if name.endswith(suffix):
-                matched.append((rel, asset))
-                break
-        if len(matched) >= max_versions:
-            break
-
+    matched = pick_releases(releases, suffix, max_versions, channel)
     if not matched:
-        print(f"SKIP {repo} ({app_id}): no stable release with *{suffix} asset yet")
+        print(f"SKIP {repo} ({app_id}): no {channel} release with *{suffix} asset yet")
         return 0
 
     repo_dir = out_dir / "repo"
@@ -175,13 +229,57 @@ def sync_app(
     repo_dir.mkdir(parents=True, exist_ok=True)
     metadata_dir.mkdir(parents=True, exist_ok=True)
 
+    # Download APKs and drop any colliding versionCode (preferring stable over a legacy dev build
+    # that reused the same versionCode so fdroid update always sees distinct monotonic codes).
+    downloaded: list[tuple[dict[str, Any], Path, int | None, int]] = []
     for rel, asset in matched:
         asset_name = asset["name"]
         dest = repo_dir / asset_name
         size = download_file(asset["browser_download_url"], dest)
-        print(f"APK  {repo} {rel['tag_name']} -> {asset_name} ({size:,} bytes)")
+        vcode = read_apk_version_code(dest)
+        downloaded.append((rel, dest, vcode, size))
 
-    latest_tag = matched[0][0]["tag_name"]
+    kept: list[tuple[dict[str, Any], Path, int | None, int]] = []
+    by_code: dict[int, tuple[dict[str, Any], Path, int | None, int]] = {}
+    for entry in downloaded:
+        rel, dest, vcode, size = entry
+        if vcode is not None and vcode in by_code:
+            prev_rel, prev_dest, _, _ = by_code[vcode]
+            prev_is_pre = bool(prev_rel.get("prerelease"))
+            cur_is_pre = bool(rel.get("prerelease"))
+            if prev_is_pre and not cur_is_pre:
+                # Replace colliding legacy pre-release with the stable APK at the same code.
+                prev_dest.unlink(missing_ok=True)
+                kept = [item for item in kept if item[2] != vcode]
+                by_code[vcode] = entry
+                kept.append(entry)
+                print(
+                    f"DROP {repo} {prev_rel['tag_name']} (same versionCode {vcode} as stable {rel['tag_name']})"
+                )
+            else:
+                dest.unlink(missing_ok=True)
+                print(
+                    f"DROP {repo} {rel['tag_name']} (duplicate versionCode {vcode} with {prev_rel['tag_name']})"
+                )
+            continue
+        if vcode is not None:
+            by_code[vcode] = entry
+        kept.append(entry)
+
+    if not kept:
+        print(f"SKIP {repo} ({app_id}): no distinct APKs left after versionCode check")
+        return 0
+
+    for rel, dest, vcode, size in kept:
+        code_note = f" code={vcode}" if vcode is not None else ""
+        print(f"APK  {repo} {rel['tag_name']} -> {dest.name} ({size:,} bytes{code_note})")
+
+    # Pull metadata from the highest versionCode release (or newest tag if aapt2 wasn't available).
+    newest = max(
+        kept,
+        key=lambda item: (item[2] if item[2] is not None else -1, not bool(item[0].get("prerelease"))),
+    )
+    latest_tag = newest[0]["tag_name"]
     tar_url = f"https://github.com/{repo}/archive/refs/tags/{latest_tag}.tar.gz"
     tar_bytes = download_bytes(tar_url)
     wrote_yml, fastlane_count = extract_metadata_from_tarball(
@@ -210,28 +308,30 @@ def sync_app(
     else:
         print(f"META {app_id}: synced YAML + {fastlane_count} Fastlane files from {latest_tag}")
 
-    return len(matched)
+    return len(kept)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("apps.json"))
     parser.add_argument("--out", type=Path, default=Path("build"))
+    parser.add_argument("--channel", choices=("stable", "beta"), default="stable")
     args = parser.parse_args()
 
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
-    repo_cfg = cfg.get("repo", {})
+    repo_key = "betaRepo" if args.channel == "beta" else "repo"
+    repo_cfg = cfg.get(repo_key) or cfg.get("repo", {})
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
 
     total_apks = 0
     for app_cfg in cfg.get("apps", []):
-        total_apks += sync_app(app_cfg, repo_cfg, args.out, token)
+        total_apks += sync_app(app_cfg, repo_cfg, args.out, token, args.channel)
 
     if total_apks == 0:
         print("ERROR: no APKs were synced from any configured repository.", file=sys.stderr)
         return 1
 
-    print(f"Done: synced {total_apks} APK(s) into {args.out / 'repo'}")
+    print(f"Done ({args.channel}): synced {total_apks} APK(s) into {args.out / 'repo'}")
     return 0
 
 
