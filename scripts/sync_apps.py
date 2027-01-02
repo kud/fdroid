@@ -65,9 +65,22 @@ def download_file(url: str, dest: Path) -> int:
     return total
 
 
-def clean_fdroid_yaml(raw_yaml: str, app_cfg: dict[str, Any]) -> str:
+def clean_fdroid_yaml(
+    raw_yaml: str,
+    app_cfg: dict[str, Any],
+    repo_cfg: dict[str, Any],
+) -> str:
     data = yaml.safe_load(raw_yaml) or {}
     cleaned = {k: v for k, v in data.items() if k not in STRIP_METADATA_KEYS}
+    author_name = app_cfg.get("authorName") or repo_cfg.get("authorName")
+    author_email = app_cfg.get("authorEmail") or repo_cfg.get("authorEmail")
+    author_website = app_cfg.get("authorWebSite") or repo_cfg.get("authorWebSite")
+    if author_name:
+        cleaned["AuthorName"] = author_name
+    if author_email:
+        cleaned["AuthorEmail"] = author_email
+    if author_website:
+        cleaned["AuthorWebSite"] = author_website
     if "WebSite" not in cleaned and app_cfg.get("website"):
         cleaned["WebSite"] = app_cfg["website"]
     if "SourceCode" not in cleaned:
@@ -78,6 +91,7 @@ def clean_fdroid_yaml(raw_yaml: str, app_cfg: dict[str, Any]) -> str:
 def extract_metadata_from_tarball(
     tar_bytes: bytes,
     app_cfg: dict[str, Any],
+    repo_cfg: dict[str, Any],
     metadata_root: Path,
 ) -> tuple[bool, int]:
     app_id = app_cfg["id"]
@@ -104,7 +118,7 @@ def extract_metadata_from_tarball(
                 if f is not None:
                     raw = f.read().decode("utf-8")
                     (metadata_root / f"{app_id}.yml").write_text(
-                        clean_fdroid_yaml(raw, app_cfg),
+                        clean_fdroid_yaml(raw, app_cfg, repo_cfg),
                         encoding="utf-8",
                     )
                     wrote_yml = True
@@ -122,7 +136,12 @@ def extract_metadata_from_tarball(
     return wrote_yml, fastlane_files
 
 
-def sync_app(app_cfg: dict[str, Any], out_dir: Path, token: str | None) -> int:
+def sync_app(
+    app_cfg: dict[str, Any],
+    repo_cfg: dict[str, Any],
+    out_dir: Path,
+    token: str | None,
+) -> int:
     app_id = app_cfg["id"]
     repo = app_cfg["repo"]
     suffix = app_cfg.get("assetSuffix", "-fdroid.apk")
@@ -165,12 +184,19 @@ def sync_app(app_cfg: dict[str, Any], out_dir: Path, token: str | None) -> int:
     latest_tag = matched[0][0]["tag_name"]
     tar_url = f"https://github.com/{repo}/archive/refs/tags/{latest_tag}.tar.gz"
     tar_bytes = download_bytes(tar_url)
-    wrote_yml, fastlane_count = extract_metadata_from_tarball(tar_bytes, app_cfg, metadata_dir)
+    wrote_yml, fastlane_count = extract_metadata_from_tarball(
+        tar_bytes,
+        app_cfg,
+        repo_cfg,
+        metadata_dir,
+    )
 
     if not wrote_yml:
         fallback_yml = {
             "Categories": ["System"],
-            "AuthorName": "Erwann Mest",
+            "AuthorName": app_cfg.get("authorName") or repo_cfg.get("authorName", "Beans on Toast"),
+            "AuthorEmail": app_cfg.get("authorEmail") or repo_cfg.get("authorEmail", "support@beansontoast.app"),
+            "AuthorWebSite": app_cfg.get("authorWebSite") or repo_cfg.get("authorWebSite", "https://beansontoast.app"),
             "WebSite": app_cfg.get("website", f"https://github.com/{repo}"),
             "SourceCode": f"https://github.com/{repo}",
             "IssueTracker": f"https://github.com/{repo}/issues",
@@ -194,11 +220,12 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
+    repo_cfg = cfg.get("repo", {})
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
 
     total_apks = 0
     for app_cfg in cfg.get("apps", []):
-        total_apks += sync_app(app_cfg, args.out, token)
+        total_apks += sync_app(app_cfg, repo_cfg, args.out, token)
 
     if total_apks == 0:
         print("ERROR: no APKs were synced from any configured repository.", file=sys.stderr)
