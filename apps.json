@@ -3,7 +3,10 @@
     "url": "https://fdroid.beansontoast.app/repo",
     "domain": "fdroid.beansontoast.app",
     "name": "Beans on Toast",
-    "description": "Small Android apps by Beans on Toast, signed directly by the author and built reproducibly from open-source releases."
+    "description": "Small Android apps by Beans on Toast, signed directly by the studio and built reproducibly from open-source releases.",
+    "authorName": "Beans on Toast",
+    "authorEmail": "support@beansontoast.app",
+    "authorWebSite": "https://beansontoast.app"
   },
   "apps": [
     {
@@ -12,6 +15,7 @@
       "assetSuffix": "-fdroid.apk",
       "metadataFile": "docs/fdroid/app.beansontoast.tutti.yml",
       "website": "https://tutti.beansontoast.app",
+      "authorEmail": "support+tutti@beansontoast.app",
       "maxVersions": 3
     },
     {
@@ -20,6 +24,7 @@
       "assetSuffix": "-fdroid.apk",
       "metadataFile": "docs/fdroid/app.beansontoast.brume.yml",
       "website": "https://brume.beansontoast.app",
+      "authorEmail": "support+brume@beansontoast.app",
       "maxVersions": 3
     },
     {
@@ -28,6 +33,7 @@
       "assetSuffix": "-fdroid.apk",
       "metadataFile": "docs/fdroid/app.beansontoast.pastille.yml",
       "website": "https://github.com/kud/pastille",
+      "authorEmail": "support+pastille@beansontoast.app",
       "maxVersions": 3
     }
   ]
