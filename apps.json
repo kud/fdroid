@@ -32,7 +32,7 @@
       "repo": "kud/pastille",
       "assetSuffix": "-fdroid.apk",
       "metadataFile": "docs/fdroid/app.beansontoast.pastille.yml",
-      "website": "https://github.com/kud/pastille",
+      "website": "https://pastille.beansontoast.app",
       "authorEmail": "support+pastille@beansontoast.app",
       "maxVersions": 3
     }
